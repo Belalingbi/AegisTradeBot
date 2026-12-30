@@ -13,7 +13,7 @@ import {
   CheckCircle2,
   AlertTriangle,
 } from "lucide-react";
-import { apiFetch, setAuthToken } from "./api/client";
+import { apiFetch, getAuthToken, setAuthToken } from "./api/client";
 import type {
   AccountSnapshotView,
   AssetClass,
@@ -83,16 +83,22 @@ interface BacktestResult {
   final_equity: string;
   total_return_pct: string;
   max_drawdown_pct: string;
+  win_rate_pct?: string;
+  sharpe_ratio?: string;
   trade_count: number;
 }
+
+type StrategyType = "ema_cross" | "rsi_reversion" | "dca_guard" | "adaptive_regime";
 
 export default function App() {
   const [user, setUser] = useState<AuthUser | null>(null);
   const [username, setUsername] = useState("admin");
-  const [password, setPassword] = useState("AegisAdmin!2026#");
+  const [password, setPassword] = useState("");
   const [totpCode, setTotpCode] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
   const [mfaSetupUri, setMfaSetupUri] = useState<string | null>(null);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [tradingMode, setTradingMode] = useState<string>("paper");
 
   const [ticks, setTicks] = useState<MarketTick[]>([]);
   const [macro, setMacro] = useState<MacroEvent[]>([]);
@@ -118,7 +124,7 @@ export default function App() {
   const [orderError, setOrderError] = useState<string | null>(null);
 
   // Strategy & Backtest state
-  const [stratType, setStratType] = useState<"ema_cross" | "rsi_reversion" | "dca_guard">("ema_cross");
+  const [stratType, setStratType] = useState<StrategyType>("ema_cross");
   const [stratSize, setStratSize] = useState("0.02");
   const [backtestRes, setBacktestRes] = useState<BacktestResult | null>(null);
 
@@ -127,29 +133,38 @@ export default function App() {
   const [connLabel, setConnLabel] = useState("Binance Spot Testnet");
   const [connKey, setConnKey] = useState("");
   const [connSecret, setConnSecret] = useState("");
-  const [connMsg, setConnMsg] = useState<string | null>(null);
+  const [connMsg, setConnMsg] = useState<{ text: string; isError: boolean } | null>(null);
+
+  const canReadAudit = user ? user.role !== "readonly" : false;
 
   const loadWorkspace = useCallback(async () => {
     try {
-      const [mkt, acct, pol, bts, aud, conns] = await Promise.all([
+      const [health, mkt, acct, pol, bts, conns] = await Promise.all([
+        apiFetch<{ default_mode: string }>("/api/health"),
         apiFetch<{ ticks: MarketTick[]; macro_calendar: MacroEvent[] }>("/api/market/snapshot"),
         apiFetch<AccountSnapshotView>("/api/account/snapshot"),
         apiFetch<{ kill_switch: { global_active: boolean } }>("/api/risk/policies"),
         apiFetch<{ bots: BotInfo[] }>("/api/strategies"),
-        apiFetch<{ events: AuditEvent[] }>("/api/audit?limit=25"),
         apiFetch<{ connectors: ConnectorPublic[] }>("/api/connectors"),
       ]);
+      setTradingMode(health.default_mode);
       setTicks(mkt.ticks);
       setMacro(mkt.macro_calendar);
       setAccount(acct);
       setKillSwitch(pol.kill_switch.global_active);
       setBots(bts.bots);
-      setAuditEvents(aud.events);
       setConnectors(conns.connectors);
-    } catch {
-      // handled gracefully
+      if (canReadAudit) {
+        const aud = await apiFetch<{ events: AuditEvent[] }>("/api/audit?limit=25");
+        setAuditEvents(aud.events);
+      } else {
+        setAuditEvents([]);
+      }
+      setWorkspaceError(null);
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : "Failed to refresh workspace");
     }
-  }, []);
+  }, [canReadAudit]);
 
   useEffect(() => {
     if (!user) return;
@@ -157,7 +172,13 @@ export default function App() {
 
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${proto}//${window.location.host}/ws/stream`);
-    ws.onopen = () => setWsConnected(true);
+    ws.onopen = () => {
+      const token = getAuthToken();
+      if (token) {
+        ws.send(JSON.stringify({ type: "auth", token }));
+        setWsConnected(true);
+      }
+    };
     ws.onclose = () => setWsConnected(false);
     ws.onmessage = (ev) => {
       try {
@@ -166,9 +187,14 @@ export default function App() {
           setTicks(msg.ticks);
           setKillSwitch(Boolean(msg.kill_switch));
           setBots(msg.bots || []);
+          if (msg.equity !== undefined && msg.daily_pnl_pct !== undefined) {
+            setAccount((prev) =>
+              prev ? { ...prev, equity: String(msg.equity), daily_pnl_pct: String(msg.daily_pnl_pct) } : prev
+            );
+          }
         }
       } catch {
-        // ignore
+        // ignore malformed telemetry frames
       }
     };
     const timer = setInterval(loadWorkspace, 4500);
@@ -196,6 +222,8 @@ export default function App() {
         }),
       });
       setAuthToken(res.access_token);
+      setPassword("");
+      setTotpCode("");
       setUser({ username: res.username, role: res.role, totp_enabled: res.totp_enabled });
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : "Login failed");
@@ -206,6 +234,7 @@ export default function App() {
     setAuthToken(null);
     setUser(null);
     setMfaSetupUri(null);
+    setWorkspaceError(null);
   };
 
   const handleSetupMfa = async () => {
@@ -214,22 +243,27 @@ export default function App() {
       setMfaSetupUri(res.otpauth_uri);
       if (user) setUser({ ...user, totp_enabled: true });
     } catch (err) {
-      alert(err instanceof Error ? err.message : "MFA setup error");
+      setWorkspaceError(err instanceof Error ? err.message : "MFA setup error");
     }
   };
 
   const handleToggleKillSwitch = async () => {
-    const next = !killSwitch;
-    const res = await apiFetch<{ global_active: boolean }>("/api/risk/kill-switch", {
-      method: "POST",
-      body: JSON.stringify({
-        scope: "global",
-        active: next,
-        reason: next ? "Operator emergency halt from workspace" : "Operator resumed trading",
-      }),
-    });
-    setKillSwitch(res.global_active);
-    loadWorkspace();
+    try {
+      setWorkspaceError(null);
+      const next = !killSwitch;
+      const res = await apiFetch<{ global_active: boolean }>("/api/risk/kill-switch", {
+        method: "POST",
+        body: JSON.stringify({
+          scope: "global",
+          active: next,
+          reason: next ? "Operator emergency halt from workspace" : "Operator resumed trading",
+        }),
+      });
+      setKillSwitch(res.global_active);
+      loadWorkspace();
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : "Failed to toggle kill-switch");
+    }
   };
 
   const handlePlaceOrder = async (e: React.FormEvent) => {
@@ -263,43 +297,63 @@ export default function App() {
   };
 
   const handleStartBot = async () => {
-    await apiFetch("/api/strategies/start", {
-      method: "POST",
-      body: JSON.stringify({
-        strategy_id: `${stratType}-${selectedSymbol.toLowerCase()}`,
-        strategy_type: stratType,
-        symbol: selectedSymbol,
-        asset_class: selectedAssetClass,
-        broker_id: "paper-universal",
-        mode: "paper",
-        order_size: stratSize,
-      }),
-    });
-    loadWorkspace();
+    try {
+      setWorkspaceError(null);
+      await apiFetch("/api/strategies/start", {
+        method: "POST",
+        body: JSON.stringify({
+          strategy_id: `${stratType}-${selectedSymbol.toLowerCase()}`,
+          strategy_type: stratType,
+          symbol: selectedSymbol,
+          asset_class: selectedAssetClass,
+          broker_id: "paper-universal",
+          mode: "paper",
+          order_size: stratSize,
+        }),
+      });
+      loadWorkspace();
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : "Failed to start bot");
+    }
   };
 
   const handleStopBot = async (id: string) => {
-    await apiFetch(`/api/strategies/${id}/stop`, { method: "POST" });
-    loadWorkspace();
+    try {
+      setWorkspaceError(null);
+      await apiFetch(`/api/strategies/${id}/stop`, { method: "POST" });
+      loadWorkspace();
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : "Failed to stop bot");
+    }
   };
 
   const handleRunBacktest = async () => {
-    const res = await apiFetch<BacktestResult>("/api/backtest", {
-      method: "POST",
-      body: JSON.stringify({
-        strategy_type: stratType,
-        symbol: selectedSymbol,
-        bars: 180,
-        initial_capital: "10000",
-        order_size: stratSize,
-      }),
-    });
-    setBacktestRes(res);
+    try {
+      setWorkspaceError(null);
+      const res = await apiFetch<BacktestResult>("/api/backtest", {
+        method: "POST",
+        body: JSON.stringify({
+          strategy_type: stratType,
+          symbol: selectedSymbol,
+          bars: 180,
+          initial_capital: "10000",
+          order_size: stratSize,
+        }),
+      });
+      setBacktestRes(res);
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : "Backtest failed");
+    }
   };
 
   const handleVerifyAudit = async () => {
-    const res = await apiFetch<{ valid: boolean; checked_events: number }>("/api/audit/verify");
-    setAuditValid(res);
+    try {
+      setWorkspaceError(null);
+      const res = await apiFetch<{ valid: boolean; checked_events: number }>("/api/audit/verify");
+      setAuditValid(res);
+    } catch (err) {
+      setWorkspaceError(err instanceof Error ? err.message : "Audit verification failed");
+    }
   };
 
   const handleSaveConnector = async (e: React.FormEvent) => {
@@ -319,10 +373,13 @@ export default function App() {
       });
       setConnKey("");
       setConnSecret("");
-      setConnMsg("Encrypted with AES-256-GCM & stored in backend vault.");
+      setConnMsg({ text: "Encrypted with AES-256-GCM & stored in backend vault.", isError: false });
       loadWorkspace();
     } catch (err) {
-      setConnMsg(err instanceof Error ? err.message : "Failed to save connector");
+      setConnMsg({
+        text: err instanceof Error ? err.message : "Failed to save connector",
+        isError: true,
+      });
     }
   };
 
@@ -391,7 +448,7 @@ export default function App() {
         <div className="brand">
           <ShieldCheck size={22} color="#38bdf8" />
           <span>AegisTradeBot</span>
-          <span className="badge badge-blue">PAPER MODE</span>
+          <span className="badge badge-blue">{tradingMode.toUpperCase()} MODE</span>
           <span className={`badge ${wsConnected ? "badge-green" : "badge-amber"}`}>
             <Activity size={11} /> {wsConnected ? "WS LIVE" : "POLLING"}
           </span>
@@ -419,6 +476,12 @@ export default function App() {
         </div>
       </header>
 
+      {workspaceError && (
+        <div className="risk-banner" style={{ background: "rgba(239,68,68,0.14)", color: "#fecaca" }}>
+          {workspaceError}
+        </div>
+      )}
+
       {mfaSetupUri && (
         <div className="risk-banner" style={{ background: "rgba(56,189,248,0.12)", color: "#bae6fd" }}>
           TOTP MFA Enabled! Add this URI to your Authenticator app:{" "}
@@ -432,7 +495,7 @@ export default function App() {
         <section className="panel">
           <div className="panel-header">
             <span>Multi-Asset Market Feed (UTC / Decimal)</span>
-            <span className="badge badge-green">13 INSTRUMENTS</span>
+            <span className="badge badge-green">{ticks.length} INSTRUMENTS</span>
           </div>
           <div className="panel-body">
             <table className="table">
@@ -635,11 +698,12 @@ export default function App() {
                   <select
                     className="select"
                     value={stratType}
-                    onChange={(e) => setStratType(e.target.value as "ema_cross" | "rsi_reversion" | "dca_guard")}
+                    onChange={(e) => setStratType(e.target.value as StrategyType)}
                   >
                     <option value="ema_cross">EMA Crossover</option>
                     <option value="rsi_reversion">RSI Mean Reversion</option>
                     <option value="dca_guard">DCA Dip Guard</option>
+                    <option value="adaptive_regime">Adaptive Regime (ER + Z-Score)</option>
                   </select>
                 </div>
                 <div>
@@ -664,6 +728,8 @@ export default function App() {
                       {backtestRes.total_return_pct}%
                     </strong>{" "}
                     | Max DD: {backtestRes.max_drawdown_pct}% | Trades: {backtestRes.trade_count}
+                    {backtestRes.win_rate_pct !== undefined && ` | Win: ${backtestRes.win_rate_pct}%`}
+                    {backtestRes.sharpe_ratio !== undefined && ` | Sharpe: ${backtestRes.sharpe_ratio}`}
                   </div>
                 </div>
               )}
@@ -754,7 +820,11 @@ export default function App() {
               <button type="submit" className="btn btn-primary">
                 <Lock size={13} /> Encrypt & Store Credentials
               </button>
-              {connMsg && <div style={{ fontSize: 11, color: "var(--green)" }}>{connMsg}</div>}
+              {connMsg && (
+                <div style={{ fontSize: 11, color: connMsg.isError ? "var(--red)" : "var(--green)" }}>
+                  {connMsg.text}
+                </div>
+              )}
               {connectors.length > 0 && (
                 <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
                   Stored Vault Connectors:{" "}
