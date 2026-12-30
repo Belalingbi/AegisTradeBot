@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -96,6 +97,7 @@ class RiskGate:
         self.allow_live_trading = allow_live_trading
         self.kill_switch = KillSwitchState()
         self.policies = default_risk_policies()
+        self._lock = threading.RLock()
 
     def _order_digest(self, req: OrderRequest) -> str:
         return sha256_hex(
@@ -165,16 +167,28 @@ class RiskGate:
         )
         return stored
 
-    def _increases_exposure(self, current_qty: Decimal, side: OrderSide) -> bool:
-        if current_qty == 0:
+    @staticmethod
+    def _is_strictly_reducing(current_qty: Decimal, side: OrderSide, order_qty: Decimal) -> bool:
+        """Return True iff order strictly reduces an existing opposite-side position without crossing zero."""
+        if order_qty <= 0 or current_qty == 0:
+            return False
+        if current_qty > 0 and side == OrderSide.SELL and order_qty <= current_qty:
             return True
-        if current_qty > 0 and side == OrderSide.BUY:
-            return True
-        if current_qty < 0 and side == OrderSide.SELL:
+        if current_qty < 0 and side == OrderSide.BUY and order_qty <= abs(current_qty):
             return True
         return False
 
     def evaluate(
+        self,
+        req: OrderRequest,
+        account_snap: AccountSnapshot,
+        market_ctx: MarketContext,
+        broker_mode: BrokerMode,
+    ) -> dict[str, Any]:
+        with self._lock:
+            return self._evaluate_locked(req, account_snap, market_ctx, broker_mode)
+
+    def _evaluate_locked(
         self,
         req: OrderRequest,
         account_snap: AccountSnapshot,
@@ -268,47 +282,63 @@ class RiskGate:
 
         pos = account_snap.positions.get(req.symbol)
         current_qty = pos.quantity if pos else Decimal("0")
-        if (policy.force_reduce_only or account_snap.in_liquidation_watch) and not req.reduce_only:
-            if self._increases_exposure(current_qty, req.side):
-                return reject(
-                    RiskRejectCode.RG_REDUCE_ONLY_VIOLATION,
-                    "Account is in REDUCE_ONLY mode; exposure-increasing orders are blocked",
-                )
-
-        # 5. Daily drawdown breach & critical margin ratio
-        if account_snap.daily_pnl_pct <= policy.max_daily_loss_pct:
-            policy.force_reduce_only = True
+        strictly_reducing = self._is_strictly_reducing(current_qty, req.side, req.quantity)
+        if (req.reduce_only or policy.force_reduce_only or account_snap.in_liquidation_watch) and not strictly_reducing:
             return reject(
-                RiskRejectCode.RG_DAILY_DRAWDOWN_BREACH,
-                f"Daily PnL {account_snap.daily_pnl_pct}% breached limit {policy.max_daily_loss_pct}%; REDUCE_ONLY activated",
+                RiskRejectCode.RG_REDUCE_ONLY_VIOLATION,
+                "REDUCE_ONLY active: order must strictly reduce an existing position without flipping direction",
             )
 
-        if account_snap.margin_ratio >= policy.critical_margin_ratio:
+        # 5. Daily drawdown breach & critical margin ratio (allow strictly-reducing unwind orders)
+        if account_snap.daily_pnl_pct <= policy.max_daily_loss_pct:
+            policy.force_reduce_only = True
+            if not strictly_reducing:
+                return reject(
+                    RiskRejectCode.RG_DAILY_DRAWDOWN_BREACH,
+                    f"Daily PnL {account_snap.daily_pnl_pct}% breached limit {policy.max_daily_loss_pct}%; REDUCE_ONLY activated",
+                )
+
+        if account_snap.margin_ratio >= policy.critical_margin_ratio and not strictly_reducing:
             return reject(
                 RiskRejectCode.RG_MARGIN_RATIO_CRITICAL,
                 f"Margin ratio {account_snap.margin_ratio} >= critical {policy.critical_margin_ratio}",
             )
 
         # 6. Notional, projected leverage, book impact, estimated slippage
-        ref_price = req.price if (req.price is not None and req.order_type == OrderType.LIMIT) else market_ctx.ask
-        if req.side == OrderSide.SELL and req.order_type == OrderType.MARKET:
-            ref_price = market_ctx.bid
+        mkt_px = market_ctx.bid if req.side == OrderSide.SELL else market_ctx.ask
+        if req.price is not None and req.order_type in (OrderType.LIMIT, OrderType.STOP_LIMIT):
+            # Conservative worst-case notional prevents lowball marketable LIMIT SELL from bypassing caps
+            ref_price = max(req.price, mkt_px)
+        elif req.stop_price is not None and req.order_type == OrderType.STOP:
+            ref_price = max(req.stop_price, mkt_px)
+        else:
+            ref_price = mkt_px
 
         order_notional = req.quantity * ref_price
-        if order_notional > policy.max_order_notional:
+        if not strictly_reducing and order_notional > policy.max_order_notional:
             return reject(
                 RiskRejectCode.RG_NOTIONAL_LIMIT_EXCEEDED,
                 f"Order notional {order_notional} exceeds cap {policy.max_order_notional}",
             )
 
-        existing_notional = sum(
-            (abs(p.quantity) * p.mark_price for p in account_snap.positions.values()),
+        signed_qty = req.quantity if req.side == OrderSide.BUY else -req.quantity
+        other_notional = sum(
+            (abs(p.quantity) * p.mark_price for sym, p in account_snap.positions.items() if sym != req.symbol),
             Decimal("0"),
         )
-        equity = account_snap.equity if account_snap.equity > 0 else Decimal("1")
-        projected_leverage = (existing_notional + order_notional) / equity
+        projected_symbol_notional = abs(current_qty + signed_qty) * ref_price
 
-        if projected_leverage > policy.max_leverage:
+        if account_snap.equity <= 0:
+            if not strictly_reducing:
+                return reject(
+                    RiskRejectCode.RG_MARGIN_RATIO_CRITICAL,
+                    f"Non-positive account equity ({account_snap.equity}); exposure-increasing orders blocked",
+                )
+            projected_leverage = Decimal("0")
+        else:
+            projected_leverage = (other_notional + projected_symbol_notional) / account_snap.equity
+
+        if not strictly_reducing and projected_leverage > policy.max_leverage:
             return reject(
                 RiskRejectCode.RG_MAX_LEVERAGE_EXCEEDED,
                 f"Projected leverage {projected_leverage:.2f}x exceeds max {policy.max_leverage}x",

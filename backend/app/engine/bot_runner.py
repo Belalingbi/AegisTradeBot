@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import uuid
 from collections import deque
 from dataclasses import dataclass, field
@@ -21,6 +22,8 @@ from ..models.domain import (
 from ..storage.database import Database
 from .risk_gate import RiskGate
 from .strategies import evaluate_strategy
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -117,58 +120,70 @@ class BotOrchestrator:
                 for bot in list(self.bots.values()):
                     if not bot.running:
                         continue
-                    prices = list(self.price_history.get(bot.symbol, []))
-                    sig = evaluate_strategy(
-                        bot.strategy_type,
-                        prices,
-                        bot.fast_period,
-                        bot.slow_period,
-                        bot.rsi_oversold,
-                        bot.rsi_overbought,
-                    )
-                    bot.ticks_processed += 1
-                    bot.last_signal = sig.action
-                    bot.last_reason = sig.reason
-                    bot.updated_at_utc = utc_now_iso()
+                    try:
+                        mctx = ctxs.get(bot.symbol)
+                        if mctx is None:
+                            bot.last_signal = "HOLD"
+                            bot.last_reason = f"Unsupported symbol: {bot.symbol}"
+                            bot.updated_at_utc = utc_now_iso()
+                            continue
 
-                    if sig.action in ("BUY", "SELL"):
-                        side = OrderSide.BUY if sig.action == "BUY" else OrderSide.SELL
-                        idem = f"bot-{bot.strategy_id}-{bot.ticks_processed}-{uuid.uuid4().hex[:8]}"
-                        req = OrderRequest(
-                            idempotency_key=idem,
-                            strategy_id=bot.strategy_id,
-                            symbol=bot.symbol,
-                            side=side,
-                            order_type=OrderType.MARKET,
-                            quantity=bot.order_size,
-                            max_slippage_bps=35,
+                        prices = list(self.price_history.get(bot.symbol, []))
+                        sig = evaluate_strategy(
+                            bot.strategy_type,
+                            prices,
+                            bot.fast_period,
+                            bot.slow_period,
+                            bot.rsi_oversold,
+                            bot.rsi_overbought,
                         )
-                        acct = self.adapter.get_account_snapshot("paper-main")
-                        mctx = ctxs[bot.symbol]
-                        decision = self.risk_gate.evaluate(req, acct, mctx, bot.mode)
-                        if decision["verdict"] == "ALLOW":
-                            ack = self.adapter.place_order(req, mctx)
-                            self.db.save_order(
-                                {
-                                    "client_order_id": ack.client_order_id,
-                                    "broker_order_id": ack.broker_order_id,
-                                    "idempotency_key": req.idempotency_key,
-                                    "account_id": acct.account_id,
-                                    "strategy_id": bot.strategy_id,
-                                    "broker_id": bot.broker_id,
-                                    "symbol": bot.symbol,
-                                    "side": side.value,
-                                    "order_type": req.order_type.value,
-                                    "quantity": str(req.quantity),
-                                    "fill_price": str(ack.fill_price) if ack.fill_price else None,
-                                    "fee_paid": str(ack.fee_paid) if ack.fee_paid else None,
-                                    "status": ack.status,
-                                    "mode": bot.mode.value,
-                                }
+                        bot.ticks_processed += 1
+                        bot.last_signal = sig.action
+                        bot.last_reason = sig.reason
+                        bot.updated_at_utc = utc_now_iso()
+
+                        if sig.action in ("BUY", "SELL"):
+                            side = OrderSide.BUY if sig.action == "BUY" else OrderSide.SELL
+                            idem = f"bot-{bot.strategy_id}-{bot.ticks_processed}-{uuid.uuid4().hex[:8]}"
+                            req = OrderRequest(
+                                idempotency_key=idem,
+                                strategy_id=bot.strategy_id,
+                                symbol=bot.symbol,
+                                side=side,
+                                order_type=OrderType.MARKET,
+                                quantity=bot.order_size,
+                                max_slippage_bps=35,
                             )
-                            bot.orders_submitted += 1
+                            with self.risk_gate._lock:
+                                acct = self.adapter.get_account_snapshot("paper-main")
+                                decision = self.risk_gate.evaluate(req, acct, mctx, bot.mode)
+                                if decision["verdict"] == "ALLOW":
+                                    ack = self.adapter.place_order(req, mctx)
+                                    self.db.save_order(
+                                        {
+                                            "client_order_id": ack.client_order_id,
+                                            "broker_order_id": ack.broker_order_id,
+                                            "idempotency_key": req.idempotency_key,
+                                            "account_id": acct.account_id,
+                                            "strategy_id": bot.strategy_id,
+                                            "broker_id": bot.broker_id,
+                                            "symbol": bot.symbol,
+                                            "side": side.value,
+                                            "order_type": req.order_type.value,
+                                            "quantity": str(req.quantity),
+                                            "fill_price": str(ack.fill_price) if ack.fill_price else None,
+                                            "fee_paid": str(ack.fee_paid) if ack.fee_paid else None,
+                                            "status": ack.status,
+                                            "mode": bot.mode.value,
+                                        }
+                                    )
+                                    bot.orders_submitted += 1
+                    except Exception as exc:
+                        logger.warning("Isolated bot '%s' tick error: %s", bot.strategy_id, exc)
+                        bot.last_reason = f"Tick error: {exc}"
+                        bot.updated_at_utc = utc_now_iso()
             except Exception:
-                pass
+                logger.exception("Bot orchestrator market tick error")
             await asyncio.sleep(1.5)
 
     def start_bot(self, cfg: ActiveBotConfig) -> dict[str, Any]:

@@ -220,25 +220,53 @@ class PaperBrokerAdapter(IBrokerAdapter):
         with self._lock:
             # Simulate realistic fill price with slight book impact
             base_px = market_ctx.ask if req.side == OrderSide.BUY else market_ctx.bid
+            impact_factor = Decimal("1") + (
+                (qty / market_ctx.top_of_book_depth) * Decimal("0.0005")
+                * (Decimal("1") if req.side == OrderSide.BUY else Decimal("-1"))
+            )
+            impact_px = quantize_step(base_px * impact_factor, spec.tick_size)
+
             if req.order_type == OrderType.LIMIT and req.price is not None:
-                fill_px = quantize_step(req.price, spec.tick_size)
+                limit_px = quantize_step(req.price, spec.tick_size)
+                if req.side == OrderSide.BUY and limit_px < market_ctx.ask:
+                    raise BrokerError(
+                        BrokerErrorCode.ORDER_REJECTED,
+                        f"Unmarketable BUY limit {limit_px} below current ask {market_ctx.ask}",
+                        False,
+                    )
+                if req.side == OrderSide.SELL and limit_px > market_ctx.bid:
+                    raise BrokerError(
+                        BrokerErrorCode.ORDER_REJECTED,
+                        f"Unmarketable SELL limit {limit_px} above current bid {market_ctx.bid}",
+                        False,
+                    )
+                fill_px = min(impact_px, limit_px) if req.side == OrderSide.BUY else max(impact_px, limit_px)
             else:
-                impact_factor = Decimal("1") + (
-                    (qty / market_ctx.top_of_book_depth) * Decimal("0.0005")
-                    * (Decimal("1") if req.side == OrderSide.BUY else Decimal("-1"))
-                )
-                fill_px = quantize_step(base_px * impact_factor, spec.tick_size)
+                fill_px = impact_px
 
             notional = qty * fill_px
             fee = (notional * self._fee_rate).quantize(Decimal("0.0001"))
 
-            if req.side == OrderSide.BUY and notional + fee > self._cash * Decimal("3"):
-                raise BrokerError(BrokerErrorCode.INSUFFICIENT_MARGIN, "Insufficient paper margin", False)
-
             signed_qty = qty if req.side == OrderSide.BUY else -qty
             existing = self._positions.get(req.symbol)
+            curr_qty = existing.quantity if existing else Decimal("0")
+            proj_qty = curr_qty + signed_qty
+
+            # Enforce symmetric margin check aligned with RiskGate asset-class leverage limits
+            max_lev = Decimal("5") if spec.asset_class == AssetClass.DERIVATIVES else Decimal("3")
+            if abs(proj_qty) > abs(curr_qty):
+                unrealized = sum((p.unrealized_pnl for p in self._positions.values()), Decimal("0"))
+                equity = self._cash + unrealized
+                other_exposure = sum(
+                    (abs(p.quantity) * p.mark_price for sym, p in self._positions.items() if sym != req.symbol),
+                    Decimal("0"),
+                )
+                projected_exposure = other_exposure + abs(proj_qty) * fill_px
+                if equity <= 0 or projected_exposure + fee > equity * max_lev:
+                    raise BrokerError(BrokerErrorCode.INSUFFICIENT_MARGIN, "Insufficient paper margin", False)
+
             if existing:
-                new_qty = existing.quantity + signed_qty
+                new_qty = proj_qty
                 if new_qty == 0:
                     realized = (fill_px - existing.avg_entry_price) * existing.quantity
                     self._cash += realized - fee
@@ -248,11 +276,12 @@ class PaperBrokerAdapter(IBrokerAdapter):
                         total_cost = existing.avg_entry_price * abs(existing.quantity) + fill_px * qty
                         new_avg = (total_cost / abs(new_qty)).quantize(spec.tick_size)
                     else:
-                        new_avg = existing.avg_entry_price
                         closed_qty = min(abs(existing.quantity), qty)
                         sign = Decimal("1") if existing.quantity > 0 else Decimal("-1")
                         realized = (fill_px - existing.avg_entry_price) * closed_qty * sign
                         self._cash += realized
+                        # Crossing zero establishes a fresh opposite-side position at fill_px
+                        new_avg = fill_px if qty > abs(existing.quantity) else existing.avg_entry_price
                     self._cash -= fee
                     self._positions[req.symbol] = Position(
                         symbol=req.symbol,

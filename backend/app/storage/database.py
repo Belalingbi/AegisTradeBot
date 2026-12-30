@@ -268,6 +268,10 @@ class Database:
                 {
                     "decision_id": decision["decision_id"],
                     "idempotency_key": decision["idempotency_key"],
+                    "account_id": account_id,
+                    "strategy_id": decision["strategy_id"],
+                    "asset_class": decision["asset_class"],
+                    "broker_mode": audit_rec["broker_mode"],
                     "verdict": decision["verdict"],
                     "reject_code": decision["reject_code"],
                     "evaluated_at_utc": decision["evaluated_at_utc"],
@@ -350,6 +354,10 @@ class Database:
                     {
                         "decision_id": r["decision_id"],
                         "idempotency_key": r["idempotency_key"],
+                        "account_id": acct,
+                        "strategy_id": r["strategy_id"],
+                        "asset_class": r["asset_class"],
+                        "broker_mode": r["broker_mode"],
                         "verdict": r["verdict"],
                         "reject_code": r["reject_code"],
                         "evaluated_at_utc": r["evaluated_at_utc"],
