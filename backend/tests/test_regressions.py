@@ -459,4 +459,8 @@ def test_justitia_tribunal_conditions() -> None:
         assert bypass_attempt.status_code == 200
         assert bypass_attempt.json()["decision"]["reject_code"] == "RG_KILL_SWITCH_ACTIVE"
 
+        # Root endpoint returns 200 (built SPA or helpful API status) instead of 404 Not Found
+        root_res = client.get("/")
+        assert root_res.status_code == 200
+
 

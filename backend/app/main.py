@@ -6,11 +6,14 @@ import asyncio
 import time
 from contextlib import asynccontextmanager
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, status
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from .adapters.paper import DEFAULT_SYMBOLS, PaperBrokerAdapter
 from .config import Settings, get_settings
@@ -103,7 +106,28 @@ def create_app(custom_settings: Settings | None = None) -> FastAPI:
         allow_headers=["Authorization", "Content-Type"],
     )
 
-    # --- Health & Security Posture ---
+    frontend_dist = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    frontend_assets = frontend_dist / "assets"
+    if frontend_assets.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(frontend_assets)), name="assets")
+
+    # --- Root & Health Posture ---
+    @app.get("/", include_in_schema=False)
+    def root():
+        index_html = frontend_dist / "index.html"
+        if index_html.is_file():
+            return FileResponse(index_html)
+        return JSONResponse(
+            {
+                "service": "AegisTradeBot API",
+                "status": "ok",
+                "docs": "/docs",
+                "health": "/api/health",
+                "frontend_dev_url": "http://localhost:5173",
+                "hint": "Run `cd frontend && npm install && npm run dev` for the UI, or `npm run build` to serve it directly on port 8000.",
+            }
+        )
+
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         return {
